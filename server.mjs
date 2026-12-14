@@ -381,7 +381,13 @@ function readRequestBody(req, maxBytes = 8192) {
 
 export function createWorkshopServer() {
   return http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${HOST}`);
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || '/', `http://${HOST}`);
+    } catch {
+      // A throw here would be an unhandled rejection, which stops the whole server.
+      return sendJson(res, 400, { error: 'Malformed request URL.' });
+    }
     const pathname = reqUrl.pathname;
     const localPort = req.socket?.localPort;
 

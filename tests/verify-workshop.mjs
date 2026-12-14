@@ -169,6 +169,22 @@ try {
   assert(/script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/.test(csp), 'CSP must hash the inline theme script');
 
   console.log('PASS: DNS-rebinding Host guard, cross-origin probe guard, and CSP headers verified');
+
+  // 5. A malformed request target must get an error reply, not crash the server.
+  const net = await import('node:net');
+  const badStatus = await new Promise((resolve) => {
+    const sock = net.connect(port, '127.0.0.1');
+    let data = '';
+    sock.on('data', (c) => { data += c; });
+    sock.on('close', () => resolve(data.split('\r\n')[0]));
+    sock.on('error', () => resolve(data.split('\r\n')[0]));
+    sock.write(`GET http://[ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
+  });
+  assert.match(badStatus, /^HTTP\/1\.1 400/, `Malformed URL should get 400, got: ${badStatus}`);
+  const stillAlive = await fetch(`${baseUrl}/health`);
+  assert.equal(stillAlive.status, 200, 'Server must survive a malformed request target');
+
+  console.log('PASS: Malformed request target answered with 400 and server stays up');
 } finally {
   await new Promise((resolve) => server.close(resolve));
 }
