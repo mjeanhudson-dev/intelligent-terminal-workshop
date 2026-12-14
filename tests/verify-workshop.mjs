@@ -1,3 +1,4 @@
+import http from 'node:http';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -40,17 +41,24 @@ const VERIFIED_URL_SET = new Set([
   'https://github.com/mjeanhudson-dev'
 ]);
 
-// 1. Check zero OS username leakage across all authored files
+// 1. Check zero OS username / home-path leakage across all authored files.
+// Look for the account as part of a home path (C:\Users\name, /home/name,
+// /Users/name) or the literal home directory, rather than the bare name: a
+// short account name such as "user" or "dev" also appears in ordinary words
+// like "user-select" and would fail the check on any machine using it.
 const osUser = os.userInfo().username;
+const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const homeDir = os.homedir();
+const leakPatterns = [
+  new RegExp(`(?:Users|home)[\\\\/]+${escapeRe(osUser)}(?![A-Za-z0-9_.-])`, 'i'),
+  ...(homeDir && homeDir.length > 1 ? [new RegExp(escapeRe(homeDir), 'i')] : [])
+];
+const leaksHome = (text) => leakPatterns.some((re) => re.test(text));
 const authoredFiles = ['index.html', 'styles.css', 'app.js', 'server.mjs', 'Start-Workshop.ps1', 'README.md', 'package.json'];
 for (const file of authoredFiles) {
   const full = path.join(rootDir, file);
   const text = fs.readFileSync(full, 'utf8');
-  assert.equal(
-    new RegExp(osUser, 'i').test(text),
-    false,
-    `OS username leaked inside ${file}`
-  );
+  assert.equal(leaksHome(text), false, `OS username or home path leaked inside ${file}`);
 }
 console.log('PASS: Zero OS username leakage across all authored files');
 
@@ -111,14 +119,56 @@ try {
     const payload = await res.json();
     assert.equal(payload.target, target);
     const rawJson = JSON.stringify(payload);
-    assert.equal(
-      new RegExp(osUser, 'i').test(rawJson),
-      false,
-      `OS username leaked inside probe response for ${target}`
-    );
+    assert.equal(leaksHome(rawJson), false, `OS username or home path leaked inside probe response for ${target}`);
   }
 
   console.log('PASS: HTTP static allowlist, CSRF token guard, and all 5 live /api/probe endpoints verified');
+
+  // 4. DNS rebinding and cross-origin guards
+  const rawRequest = ({ method = 'GET', urlPath = '/', headers = {}, body }) =>
+    new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers }, (res) => {
+        let data = '';
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
+      });
+      req.on('error', reject);
+      if (body !== undefined) req.write(body);
+      req.end();
+    });
+
+  const rebindPage = await rawRequest({ urlPath: '/', headers: { Host: `attacker.example:${port}` } });
+  assert.equal(rebindPage.status, 421, 'Foreign Host header must not receive index.html');
+  assert(!rebindPage.body.includes(token), 'Session token leaked to a foreign Host');
+
+  const rebindProbe = await rawRequest({
+    method: 'POST',
+    urlPath: '/api/probe',
+    headers: { Host: `attacker.example:${port}`, 'Content-Type': 'application/json', 'x-workshop-token': token },
+    body: JSON.stringify({ target: 'overview' })
+  });
+  assert.equal(rebindProbe.status, 421, 'Foreign Host header must not reach /api/probe');
+
+  const crossOrigin = await rawRequest({
+    method: 'POST',
+    urlPath: '/api/probe',
+    headers: {
+      Host: `127.0.0.1:${port}`,
+      Origin: 'https://evil.example',
+      'Content-Type': 'application/json',
+      'x-workshop-token': token
+    },
+    body: JSON.stringify({ target: 'overview' })
+  });
+  assert.equal(crossOrigin.status, 403, 'Cross-origin probe must be refused even with a token');
+
+  const localhostPage = await rawRequest({ urlPath: '/', headers: { Host: `localhost:${port}` } });
+  assert.equal(localhostPage.status, 200);
+  const csp = localhostPage.headers['content-security-policy'] || '';
+  assert(csp.includes("frame-ancestors 'none'"), 'CSP header missing');
+  assert(/script-src 'self' 'sha256-[A-Za-z0-9+/=]+'/.test(csp), 'CSP must hash the inline theme script');
+
+  console.log('PASS: DNS-rebinding Host guard, cross-origin probe guard, and CSP headers verified');
 } finally {
   await new Promise((resolve) => server.close(resolve));
 }
