@@ -22,6 +22,78 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml; charset=utf-8'
 };
 const ALLOWED_STATIC_FILES = new Set(['index.html', 'styles.css', 'app.js']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+/** Hashes every inline <script> in index.html so the CSP can allow exactly those. */
+function inlineScriptHashes() {
+  try {
+    const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+    const hashes = [];
+    for (const m of html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)) {
+      hashes.push(`'sha256-${crypto.createHash('sha256').update(m[1], 'utf8').digest('base64')}'`);
+    }
+    return hashes;
+  } catch {
+    return [];
+  }
+}
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  `script-src 'self' ${inlineScriptHashes().join(' ')}`.trim(),
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
+const SECURITY_HEADERS = {
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': CONTENT_SECURITY_POLICY
+};
+
+function splitHostPort(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (v.startsWith('[')) {
+    const end = v.indexOf(']');
+    if (end === -1) return { host: v, port: '' };
+    const rest = v.slice(end + 1);
+    return { host: v.slice(0, end + 1), port: rest.startsWith(':') ? rest.slice(1) : '' };
+  }
+  const idx = v.lastIndexOf(':');
+  return idx === -1 ? { host: v, port: '' } : { host: v.slice(0, idx), port: v.slice(idx + 1) };
+}
+
+/**
+ * DNS-rebinding guard. A hostile page can point its own domain at 127.0.0.1;
+ * the browser then treats this server as that page's origin, fetches index.html,
+ * reads the session token and calls /api/probe. Refusing any Host header that
+ * is not loopback on our own port closes that path.
+ */
+export function isAllowedHost(hostHeader, localPort) {
+  if (!hostHeader) return false;
+  const { host, port } = splitHostPort(hostHeader);
+  if (!LOOPBACK_HOSTS.has(host)) return false;
+  return port === '' || port === String(localPort);
+}
+
+/** Only the workshop page itself (same loopback origin) may call the API. */
+export function isAllowedOrigin(origin, localPort) {
+  if (origin === undefined) return true;
+  try {
+    const u = new URL(origin);
+    const host = u.hostname.toLowerCase() === '::1' ? '[::1]' : u.hostname.toLowerCase();
+    return u.protocol === 'http:' && LOOPBACK_HOSTS.has(host) && (u.port || '80') === String(localPort);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Normalize OS-specific user home paths so responses never expose the local Windows account name.
@@ -277,11 +349,16 @@ const PROBE_HANDLERS = {
 function sendJson(res, statusCode, data) {
   const payload = JSON.stringify(data, null, 2);
   res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff'
+    ...SECURITY_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8'
   });
   res.end(payload);
+}
+
+function tokensMatch(a, b) {
+  const left = Buffer.from(a, 'utf8');
+  const right = Buffer.from(b, 'utf8');
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
 function readRequestBody(req, maxBytes = 8192) {
@@ -304,16 +381,30 @@ function readRequestBody(req, maxBytes = 8192) {
 
 export function createWorkshopServer() {
   return http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url || '/', `http://${HOST}`);
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || '/', `http://${HOST}`);
+    } catch {
+      // A throw here would be an unhandled rejection, which stops the whole server.
+      return sendJson(res, 400, { error: 'Malformed request URL.' });
+    }
     const pathname = reqUrl.pathname;
+    const localPort = req.socket?.localPort;
+
+    if (!isAllowedHost(req.headers.host, localPort)) {
+      return sendJson(res, 421, { error: 'Host must be 127.0.0.1 or localhost.' });
+    }
 
     if (req.method === 'GET' && pathname === '/health') {
       return sendJson(res, 200, { status: 'ok', service: 'intelligent-terminal-workshop' });
     }
 
     if (req.method === 'POST' && pathname === '/api/probe') {
+      if (!isAllowedOrigin(req.headers.origin, localPort)) {
+        return sendJson(res, 403, { error: 'Origin not allowed.' });
+      }
       const token = req.headers['x-workshop-token'];
-      if (typeof token !== 'string' || token !== SESSION_TOKEN) {
+      if (typeof token !== 'string' || !tokensMatch(token, SESSION_TOKEN)) {
         return sendJson(res, 403, { error: 'Invalid or missing workshop session token.' });
       }
       try {
@@ -354,17 +445,15 @@ export function createWorkshopServer() {
     if (relPath === 'index.html') {
       const html = fs.readFileSync(safePath, 'utf8').replace('__WORKSHOP_TOKEN__', SESSION_TOKEN);
       res.writeHead(200, {
-        'Content-Type': contentType,
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff'
+        ...SECURITY_HEADERS,
+        'Content-Type': contentType
       });
       return res.end(req.method === 'HEAD' ? undefined : html);
     }
 
     res.writeHead(200, {
-      'Content-Type': contentType,
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff'
+      ...SECURITY_HEADERS,
+      'Content-Type': contentType
     });
     return req.method === 'HEAD' ? res.end() : fs.createReadStream(safePath).pipe(res);
   });
